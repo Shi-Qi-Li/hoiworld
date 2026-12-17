@@ -1,2 +1,16 @@
-**/*__pycache__/
-**/*/.DS_Store
+# Python bytecode, test caches, and packaging
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+/build/
+/dist/
+/.venv/
+
+# Model downloads and training or inference outputs
+/checkpoints/
+/models/
+/outputs/
+
+# macOS Finder metadata
+.DS_Store
