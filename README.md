@@ -120,6 +120,21 @@ bash scripts/train.sh
 
 We train with the flow-matching objective of the base model, freeze the VAE and the text encoder, and fine-tune the DiT with LoRA together with the attention-bias gates. All hyperparameters are listed in [`scripts/train.sh`](scripts/train.sh); `python scripts/train_biased_attn.py --help` lists the options for the attention bias and the dropout.
 
+### Fine-tuning from the released weights
+
+[`scripts/finetune.sh`](scripts/finetune.sh) continues training from the released LoRA weights and attention gates on any split in the format above:
+
+```bash
+WAN_ROOT=/path/to/Wan2.2-Fun-A14B-Control \
+CKPT_ROOT=checkpoints/HOIWorld \
+DATA_ROOT=/path/to/split \
+METADATA=metadata.csv \
+OUTPUT_ROOT=outputs/finetune \
+bash scripts/finetune.sh
+```
+
+It trains each expert for `MAX_STEPS=1000` steps at `HIGH_LR=2e-5` and `LOW_LR=1e-5`; these are starting points, not tuned values. Compared with `train.sh` it also sets `--trainable_dtype float32`, because in bf16 updates this small round away for many weights, and `--attn_bias_backend sdpa`, because FlexAttention cannot train the gates before PyTorch 2.6.
+
 ## Repository layout
 
 ```
@@ -128,6 +143,7 @@ scripts/
 ├── train.py               # base Wan LoRA trainer, reused by train_biased_attn.py
 ├── inference.py           # dataset inference and side-by-side comparisons
 ├── train.sh               # training recipe for both experts
+├── finetune.sh            # fine-tuning recipe, starting from the released weights
 ├── inference.sh           # inference with the released checkpoints
 └── preprocess_hot3d.sh    # Pi3 → peeled compiler → dataset export (batch)
 preprocess/

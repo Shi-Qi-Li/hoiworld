@@ -15,6 +15,7 @@ import sys
 
 import accelerate
 import numpy as np
+import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -31,6 +32,7 @@ from diffsynth.core.data.operators import (  # noqa: E402
 from diffsynth.diffusion import *  # noqa: E402,F401,F403
 from diffsynth.models.wan_video_dit_biased_attn import (  # noqa: E402
     enable_biased_attn,
+    load_biased_attn_state,
     pool_fg_mask_to_tokens,
 )
 
@@ -65,6 +67,8 @@ class WanTrainingModuleBiasedAttn(WanTrainingModule):
         attn_bias_learnable=True,
         attn_bias_init=0.0,
         attn_bias_compile=True,
+        attn_bias_backend="flex",
+        trainable_dtype="bfloat16",
         prompt_dropout_prob=0.0,
         reference_dropout_prob=0.0,
         **kwargs,
@@ -78,7 +82,18 @@ class WanTrainingModuleBiasedAttn(WanTrainingModule):
             learnable=attn_bias_learnable,
             init=attn_bias_init,
             compile_flex=attn_bias_compile,
+            backend=attn_bias_backend,
         )
+        # --lora_checkpoint restores only the LoRA matrices; without this the trained gates restart at attn_bias_init.
+        lora_checkpoint = kwargs.get("lora_checkpoint")
+        if lora_checkpoint is not None:
+            dit = getattr(self.pipe, kwargs["lora_base_model"])
+            if load_biased_attn_state(dit, lora_checkpoint) != len(dit.blocks):
+                raise ValueError(f"{lora_checkpoint} does not hold one attn_bias_gate per block")
+        if trainable_dtype == "float32":
+            # In bf16 an update much smaller than the weight rounds away, so low learning rates leave many weights stuck.
+            for param in self.trainable_modules():
+                param.data = param.data.float()
         self.prompt_dropout_prob = prompt_dropout_prob
         self.reference_dropout_prob = reference_dropout_prob
 
@@ -101,6 +116,10 @@ def biased_attn_parser():
     parser.add_argument("--attn_bias_learnable", type=str2bool, default=True, help="Learn per-(layer,head) gate. If false, gate is fixed at --attn_bias_init.")
     parser.add_argument("--attn_bias_init", type=float, default=0.0, help="Initial (or fixed) gate value.")
     parser.add_argument("--attn_bias_compile", type=str2bool, default=True, help="torch.compile the flex_attention call.")
+    parser.add_argument("--attn_bias_backend", type=str, default="flex", choices=["flex", "sdpa"],
+                        help="flex: FlexAttention; training the gates needs PyTorch 2.6+. sdpa: same bias with plain SDPA, any version.")
+    parser.add_argument("--trainable_dtype", type=str, default="bfloat16", choices=["bfloat16", "float32"],
+                        help="Precision of the trained LoRA weights. Use float32 for low learning rates (below about 1e-4).")
     parser.add_argument("--prompt_dropout_prob", type=float, default=0.0, help="Probability of replacing the prompt with an empty string.")
     parser.add_argument("--reference_dropout_prob", type=float, default=0.0, help="Probability of dropping the reference image.")
     return parser
@@ -163,6 +182,8 @@ if __name__ == "__main__":
         attn_bias_learnable=args.attn_bias_learnable,
         attn_bias_init=args.attn_bias_init,
         attn_bias_compile=args.attn_bias_compile,
+        attn_bias_backend=args.attn_bias_backend,
+        trainable_dtype=args.trainable_dtype,
         prompt_dropout_prob=args.prompt_dropout_prob,
         reference_dropout_prob=args.reference_dropout_prob,
     )

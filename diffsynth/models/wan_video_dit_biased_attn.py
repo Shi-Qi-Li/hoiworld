@@ -100,6 +100,32 @@ def _biased_flex_attention(q, k, v, num_heads, gate, fg, bg, tgate, bg_to_fg):
     return out
 
 
+def _biased_sdpa_attention(q, k, v, num_heads, gate, fg, bg, tgate, bg_to_fg):
+    """Same attention as `_biased_flex_attention`, computed with plain SDPA.
+
+    The bias is a product of a query term and a key term, so one extra channel
+    on q and k adds it to the dot product:
+        [q, b_q * sqrt(d)] . [k, fg_k] / sqrt(d) = q . k / sqrt(d) + b_q * fg_k
+    Unlike FlexAttention before PyTorch 2.6, this can backpropagate into `gate`.
+    """
+    q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
+    k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
+    v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)
+    d = q.shape[-1]
+
+    q_bias = gate.float()[None, :, None] * tgate.float()[:, None, None]
+    q_bias = q_bias * (bg.float() if bg_to_fg else torch.ones_like(bg).float())[:, None, :]
+    k_bias = fg[:, None, :].expand(-1, num_heads, -1)
+
+    # Pad by 8 channels, not 1: the flash kernel needs a head size divisible by 8.
+    q = torch.cat([q, F.pad((q_bias * d ** 0.5).to(q.dtype)[..., None], (0, 7))], dim=-1)
+    k = torch.cat([k, F.pad(k_bias.to(k.dtype)[..., None], (0, 7))], dim=-1)
+    v = F.pad(v, (0, 8))
+
+    out = F.scaled_dot_product_attention(q, k, v, scale=d ** -0.5)[..., :d]
+    return rearrange(out, "b n s d -> b s (n d)")
+
+
 def biased_self_attn_forward(self, x, freqs):
     """Drop-in replacement for `SelfAttention.forward` that applies a foreground
     attention bias when `self._biased_ctx` is set, and is otherwise identical to
@@ -116,7 +142,8 @@ def biased_self_attn_forward(self, x, freqs):
         x = self.attn(q, k, v)
     else:
         fg, bg, tgate, bg_to_fg = ctx
-        x = _biased_flex_attention(q, k, v, self.num_heads, self.attn_bias_gate, fg, bg, tgate, bg_to_fg)
+        attn_fn = _biased_sdpa_attention if self._biased_backend == "sdpa" else _biased_flex_attention
+        x = attn_fn(q, k, v, self.num_heads, self.attn_bias_gate, fg, bg, tgate, bg_to_fg)
     return self.o(x)
 
 
@@ -222,6 +249,7 @@ def enable_biased_attn(
     learnable=True,
     init=0.0,
     compile_flex=True,
+    backend="flex",
 ):
     """Install foreground-biased self-attention on the pipeline's DiT expert(s).
 
@@ -229,7 +257,12 @@ def enable_biased_attn(
     buffer), monkeypatches each block's `self_attn.forward`, and swaps
     `pipe.model_fn`. Call this AFTER LoRA injection so gate params are trainable
     and registered under the pipeline `nn.Module` tree.
+
+    `backend` is "flex" (FlexAttention) or "sdpa" (the same bias with plain SDPA).
+    Training the gates with "flex" needs PyTorch 2.6 or newer.
     """
+    if backend not in ("flex", "sdpa"):
+        raise ValueError(f"Unknown biased attention backend: {backend}")
     global _FLEX_FN
     _FLEX_FN = torch.compile(flex_attention, dynamic=False) if compile_flex else flex_attention
 
@@ -251,6 +284,7 @@ def enable_biased_attn(
                     del sa.attn_bias_gate
                 sa.register_buffer("attn_bias_gate", gate)
             sa._biased_ctx = None
+            sa._biased_backend = backend
             sa.forward = types.MethodType(biased_self_attn_forward, sa)
 
     pipe.model_fn = model_fn_wan_video_biased_attn
